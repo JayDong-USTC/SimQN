@@ -61,14 +61,16 @@ class SubnetManager:
         self.sim = simulator
         self.partition = partition
 
+        self.sim.node_to_rank = partition.copy()
+
         self.nodes: Dict[str, QNode] = {}
         self.qchannels: List[QuantumChannel] = []
         self.cchannels: List[ClassicChannel] = []
         self._channel_map: dict = {}  
 
-        self._build(nodes, qchannels, cchannels)
+        self.build(nodes, qchannels, cchannels)
 
-    def _build(self,
+    def build(self,
                nodes: List[QNode],
                qchannels: List[QuantumChannel],
                cchannels: List[ClassicChannel]):
@@ -78,32 +80,32 @@ class SubnetManager:
             self.sim.register_entity(node)
 
         for qch in qchannels:
-            self._install_one_channel(qch, self.qchannels)
+            self.install_one_channel(qch, self.qchannels)
 
         for cch in cchannels:
-            self._install_one_channel(cch, self.cchannels)
+            self.install_one_channel(cch, self.cchannels)
 
         for node in nodes:
             if self.partition.get(node.name, 0) == self.rank:
                 node.install(self.sim)
 
-    def _install_one_channel(self, channel, channel_list):
+    def install_one_channel(self, channel, channel_list):
         """Determine if a channel is intra-process or cross-process."""
         owners = {self.partition.get(n.name, 0) for n in channel.node_list}
 
         if len(owners) <= 1:
-            self._install_regular(channel, channel_list)
+            self.install_regular(channel, channel_list)
         else:
-            self._install_remote(channel, channel_list)
+            self.install_remote(channel, channel_list)
 
-    def _install_regular(self, channel, channel_list):
+    def install_regular(self, channel, channel_list):
         """An intra-process channel: just install it on the simulator."""
         self.sim.register_entity(channel)
         channel.install(self.sim)
         channel_list.append(channel)
         self._channel_map[channel] = channel
 
-    def _install_remote(self, original, channel_list):
+    def install_remote(self, original, channel_list):
         """
         A cross-process channel: replace the original channel with a RemoteChannel
         on each locally-owned node.

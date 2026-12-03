@@ -41,6 +41,16 @@ class WernerStateEntanglement(BaseEntanglement, QuantumModel):
         self.name = name
         self.is_decoherenced = False
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for attr in ('src', 'dst'):
+            if attr in state and state[attr] is not None and hasattr(state[attr], 'name'):
+                state[attr] = state[attr].name
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
     @property
     def fidelity(self) -> float:
         return (self.w * 3 + 1) / 4
@@ -49,13 +59,17 @@ class WernerStateEntanglement(BaseEntanglement, QuantumModel):
     def fidelity(self, fidelity: float = 1):
         self.w = (fidelity * 4 - 1) / 3
 
-    def swapping(self, epr: "WernerStateEntanglement", name: Optional[str] = None):
+    def swapping(self, epr: "WernerStateEntanglement", name: Optional[str] = None,
+                 prob_sample: Optional[float] = None):
         """
         Use `self` and `epr` to perfrom swapping and distribute a new entanglement
 
         Args:
             epr (WernerEntanglement): another entanglement
             name (str): the name of the new entanglement
+            prob_sample (float): accepted for interface uniformity with the
+                stochastic Bell-state swap; the Werner swap is deterministic
+                so the value is ignored.
         Returns:
             the new distributed entanglement
         """
@@ -68,7 +82,8 @@ class WernerStateEntanglement(BaseEntanglement, QuantumModel):
         ne.w = self.w * epr.w
         return ne
 
-    def distillation(self, epr: "WernerStateEntanglement", name: Optional[str] = None):
+    def distillation(self, epr: "WernerStateEntanglement", name: Optional[str] = None,
+                     prob_sample: Optional[float] = None):
         """
         Use `self` and `epr` to perfrom distillation and distribute a new entanglement.
         Using Bennett 96 protocol and estimate lower bound.
@@ -76,6 +91,10 @@ class WernerStateEntanglement(BaseEntanglement, QuantumModel):
         Args:
             epr (WernerEntanglement): another entanglement
             name (str): the name of the new entanglement
+            prob_sample (float): an explicit random sample in [0, 1).
+                When provided, it replaces the internal random draw so that
+                the same operation yields the same result across serial and
+                parallel simulation (e.g. when the Global QSM executes it).
         Returns:
             the new distributed entanglement
         """
@@ -88,7 +107,8 @@ class WernerStateEntanglement(BaseEntanglement, QuantumModel):
         self.is_decoherenced = True
         fmin = min(self.fidelity, epr.fidelity)
 
-        if get_rand() > (fmin ** 2 + 5 / 9 * (1 - fmin) ** 2 + 2 / 3 * fmin * (1 - fmin)):
+        r = get_rand() if prob_sample is None else prob_sample
+        if r > (fmin ** 2 + 5 / 9 * (1 - fmin) ** 2 + 2 / 3 * fmin * (1 - fmin)):
             ne.is_decoherenced = True
             ne.fidelity = 0
             return

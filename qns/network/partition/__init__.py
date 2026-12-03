@@ -15,11 +15,12 @@
 #    You should have received a copy of the GNU General Public License
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-from .partition import Partitioner, ManualPartitioner, RoundRobinPartitioner
+from .partition import Partitioner, ManualPartitioner, RoundRobinPartitioner, StaticTopologyPartitioner as TopologyPartitioner
 from .subnet import SubnetManager
 __all__ = [
     "Partitioner",
     "ManualPartitioner",
     "RoundRobinPartitioner",
+    "TopologyPartitioner",
     "SubnetManager"
 ]
