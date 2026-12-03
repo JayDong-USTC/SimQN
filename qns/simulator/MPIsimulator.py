@@ -16,10 +16,12 @@
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import time
-from typing import Optional, Type, Dict, Any
+from typing import Optional, Type, Dict, Any, List
 from qns.simulator.ts import Time, default_accuracy
 from qns.simulator.event import Event
 from qns.simulator.pool import DefaultEventPool
+from qns.simulator.qsm_client import QSMClient
+from qns.simulator.local_qsm import LocalQSM
 import qns.utils.log as log
 from . import ts
 from collections import deque
@@ -41,7 +43,10 @@ class MPISimulator(object):
                  accuracy: int = default_accuracy,
                  pool_cls: Type[DefaultEventPool] = DefaultEventPool,
                  pool_kwargs: Optional[Dict[str, Any]] = None,
-                 lookahead: float = default_lookahead) -> None:
+                 lookahead: float = default_lookahead,
+                 qsm_enabled: bool = False,
+                 qsm_host: str = "127.0.0.1",
+                 qsm_port: int = 9527) -> None:
         """
         Args:
             comm (MPI.Comm): the MPI communicator
@@ -51,6 +56,9 @@ class MPISimulator(object):
             pool_cls (Type[DefaultEventPool]): the event pool class
             pool_kwargs (Optional[Dict[str, Any]]): the keyword arguments for event pool
             lookahead (float): the lookahead time
+            qsm_enabled (bool): enable QSM-based cross-process entanglement management
+            qsm_host (str): QSM server hostname
+            qsm_port (int): QSM server TCP port
         """
         self.accuracy = comm.bcast(accuracy, root=0)  
         ts.default_accuracy = self.accuracy           
@@ -76,6 +84,20 @@ class MPISimulator(object):
         self.local_time: Time = self.ts
         self._entity_registry: Dict[str, object] = {}
 
+        self.qsm_enabled = qsm_enabled
+        self._qsm_client: Optional[QSMClient] = None
+        self.qsm: Optional[LocalQSM] = None
+        self._qsm_round: int = 0
+        self.node_to_rank: Dict[str, int] = {}
+
+        if self.qsm_enabled:
+            self._qsm_client = QSMClient(
+                host=qsm_host, port=qsm_port, rank=self.rank)
+            self._qsm_client.connect()
+            self._qsm_client.register(size=self.size)
+            self.qsm = LocalQSM(
+                rank=self.rank, client=self._qsm_client, simulator=self)
+
     def register_entity(self, entity) -> None:
         """Register an entity by its name for cross-process event remapping."""
         if entity.name is not None:
@@ -85,13 +107,31 @@ class MPISimulator(object):
         """Remap remote entity references in a received event to local entities."""
         if not self._entity_registry:
             return
-        for attr_name in ('by', 'dest'):
+        for attr_name in ('by', 'dest', 'qchannel', 'cchannel'):
             if hasattr(event, attr_name):
                 obj = getattr(event, attr_name)
                 if obj is not None and hasattr(obj, 'name') and obj.name is not None:
                     local = self._entity_registry.get(obj.name)
                     if local is not None:
                         setattr(event, attr_name, local)
+        if hasattr(event, 'qubit') and event.qubit is not None:
+            qubit = event.qubit
+            for attr_name in ('src', 'dst'):
+                if hasattr(qubit, attr_name):
+                    val = getattr(qubit, attr_name)
+                    if isinstance(val, str) and val is not None:
+                        local = self._entity_registry.get(val)
+                        if local is not None:
+                            setattr(qubit, attr_name, local)
+        if hasattr(event, 'packet') and event.packet is not None:
+            pkt = event.packet
+            for attr_name in ('src', 'dest'):
+                if hasattr(pkt, attr_name):
+                    obj = getattr(pkt, attr_name)
+                    if obj is not None and hasattr(obj, 'name') and obj.name is not None:
+                        local = self._entity_registry.get(obj.name)
+                        if local is not None:
+                            setattr(pkt, attr_name, local)
 
     @property
     def local_min_time(self) -> Time:
@@ -151,6 +191,118 @@ class MPISimulator(object):
         '''
         if self.event_pool.add_event(event):
             self.total_events += 1
+
+    def get_node_rank(self, node_name: str) -> Optional[int]:
+        """Return the MPI rank that owns a given node.
+
+        Args:
+            node_name: the node's name string
+
+        Returns:
+            the MPI rank, or None if the node is not in the mapping
+        """
+        return self.node_to_rank.get(node_name)
+
+    @property
+    def qsm_client(self) -> Optional[QSMClient]:
+        """Return the QSM client, or None if QSM is disabled."""
+        return self._qsm_client
+
+    def qsm_sync(self) -> None:
+        """Perform the QSM synchronization barrier.
+
+        Every worker uploads its locally queued operations (if any) and
+        receives the instructions generated by the Global QSM for this rank.
+        The Global QSM barriers on the round number so a worker never observes
+        a shared state before the peer operation that produced it.
+        """
+        if not self.qsm_enabled or self.qsm is None:
+            return
+
+        any_ops = self.comm.allreduce(
+            int(self.qsm.haspending_ops), op=MPI.LOR)
+        if not any_ops:
+            return
+
+        instructions = self.qsm.flush(self._qsm_round)
+        self._qsm_round += 1
+
+        for instr in instructions:
+            self.apply_qsm_instruction(instr)
+
+    def apply_qsm_instruction(self, instr: dict) -> None:
+        """Apply a single QSM instruction to local simulation state.
+
+        The Global QSM produces two instruction types:
+
+        * ``set_epr`` -- writes the authoritative result of a cross-process
+          operation into the affected node's ``EntanglementDistributionApp``
+          transmit state;
+        * ``set_memory`` -- writes the result into a shared memory slot such as
+          ``node:L`` / ``node:R`` (used by ``ConcurrentSwappingApp``).
+        """
+        from qns.network.protocol.entanglement_distribution import EntanglementDistributionApp
+        from qns.simulator.qsm_common import dict_to_state
+
+        if instr.get("type") == "set_memory":
+            self.apply_memory_instruction(instr)
+            return
+
+        if instr.get("type") != "set_epr":
+            log.debug("QSM: ignoring unknown instruction %r", instr.get("type"))
+            return
+
+        node_name = instr.get("node")
+        transmit_id = instr.get("transmit_id")
+        role = instr.get("role")
+
+        entity = self._entity_registry.get(node_name)
+        if entity is None:
+            log.debug("QSM set_epr: node %s not found in local registry", node_name)
+            return
+
+        apps = entity.get_apps(EntanglementDistributionApp)
+        if not apps:
+            log.debug("QSM set_epr: no EntanglementDistributionApp on node %s", node_name)
+            return
+
+        app = apps[0]
+        transmit = app.state.get(transmit_id)
+        if transmit is None:
+            log.debug("QSM set_epr: transmit %s not found on node %s", transmit_id, node_name)
+            return
+
+        new_epr = dict_to_state(instr["state"])
+        new_epr.transmit_id = transmit_id
+
+        if role == "first":
+            app.set_first_epr(new_epr, transmit_id)
+        elif role == "second":
+            app.set_second_epr(new_epr, transmit_id)
+
+        log.debug("QSM set_epr: node=%s role=%s epr=%s",
+                  node_name, role, new_epr.name)
+
+    def apply_memory_instruction(self, instr: dict) -> None:
+        from qns.simulator.qsm_common import dict_to_state
+
+        entity = self._entity_registry.get(instr.get("node"))
+        if entity is None or not getattr(entity, "memories", None):
+            log.debug("QSM set_memory: node %s not found in local registry",
+                      instr.get("node"))
+            return
+
+        memory = entity.memories[0]
+        key = f"{entity.name}:{instr.get('side')}"
+        if memory.get(key) is not None:
+            memory.read(key)
+
+        new_epr = dict_to_state(instr["state"])
+        new_epr.name = key
+        new_epr.far = self._entity_registry.get(instr.get("far"))
+        new_epr.ED = instr.get("ed")
+        if not memory.write(new_epr):
+            log.debug("QSM set_memory: memory full at %s", entity.name)
 
     def run(self) -> None:
         '''
@@ -221,11 +373,19 @@ class MPISimulator(object):
                     m.handle(event)
             self.local_time = self.sync_time
             self.event_pool.tc = self.local_time
-            #notify_global_QSM_about_synchronization()
+            self.qsm_sync()
 
         tre = time.time()
         self.time_spend = tre - trs
         log.debug("simulation finished.")
+
+        if self.qsm_enabled and self._qsm_client is not None:
+            if self.rank == 0:
+                try:
+                    self._qsm_client.shutdown()
+                except Exception:
+                    pass
+            self._qsm_client.close()
 
         if tre - trs == 0:
             log.debug(f"runtime {tre - trs}, {self.total_events} events,\

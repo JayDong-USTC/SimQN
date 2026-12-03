@@ -10,8 +10,6 @@ from qns.network.protocol.entanglement_distribution import EntanglementDistribut
 
 
 log.logger.setLevel(logging.INFO)
-
-# constrains
 init_fidelity = 0.99
 nodes_number = 20
 lines_number = 19

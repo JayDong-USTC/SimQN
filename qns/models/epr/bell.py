@@ -30,13 +30,14 @@ class BellStateEntanglement(BaseEntanglement, QuantumModel):
         super().__init__(fidelity=1, name=name)
         self.p_swap = p_swap
 
-    def swapping(self, epr: "BellStateEntanglement"):
-        ne = BellStateEntanglement()
+    def swapping(self, epr: "BellStateEntanglement", name: Optional[str] = None,
+                 prob_sample: Optional[float] = None):
+        ne = BellStateEntanglement(name=name)
         if self.is_decoherenced or epr.is_decoherenced:
             ne.is_decoherenced = True
             ne.fidelity = 0
 
-        r = get_rand()
+        r = get_rand() if prob_sample is None else prob_sample
         if r > min(self.p_swap, epr.p_swap):
             ne.is_decoherenced = True
             ne.fidelity = 0

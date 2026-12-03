@@ -204,31 +204,32 @@ class EntanglementDistributionApp(Application):
 
         if cmd == "swap":
             if self.own != transmit.src:
-                # perfrom entanglement swapping
-                first_epr: WernerStateEntanglement = self.memory.read(
-                    transmit.first_epr_name)
-                second_epr: WernerStateEntanglement = self.memory.read(
-                    transmit.second_epr_name)
-                new_epr = first_epr.swapping(second_epr, name=uuid.uuid4().hex)
-                log.debug(
-                    f"{self.own}:perform swap use {first_epr} and {second_epr}")
-                log.debug(f"{self.own}:perform swap generate {new_epr}")
+                if self.is_cross_process_swap(transmit, from_node):
+                    self.qsm_swap(transmit, from_node)
+                else:
+                    first_epr: WernerStateEntanglement = self.memory.read(
+                        transmit.first_epr_name)
+                    second_epr: WernerStateEntanglement = self.memory.read(
+                        transmit.second_epr_name)
+                    new_epr = first_epr.swapping(second_epr, name=uuid.uuid4().hex)
+                    log.debug(
+                        f"{self.own}:perform swap use {first_epr} and {second_epr}")
+                    log.debug(f"{self.own}:perform swap generate {new_epr}")
 
-                src: QNode = transmit.src
-                app: EntanglementDistributionApp = src.get_apps(
-                    EntanglementDistributionApp)[0]
-                app.set_second_epr(new_epr, transmit_id=transmit_id)
+                    src: QNode = transmit.src
+                    app: EntanglementDistributionApp = src.get_apps(
+                        EntanglementDistributionApp)[0]
+                    app.set_second_epr(new_epr, transmit_id=transmit_id)
 
-                app: EntanglementDistributionApp = from_node.get_apps(
-                    EntanglementDistributionApp)[0]
-                app.set_first_epr(new_epr, transmit_id=transmit_id)
+                    app: EntanglementDistributionApp = from_node.get_apps(
+                        EntanglementDistributionApp)[0]
+                    app.set_first_epr(new_epr, transmit_id=transmit_id)
 
             classic_packet = ClassicPacket(
                 msg={"cmd": "next", "transmit_id": transmit_id}, src=self.own, dest=from_node)
             cchannel.send(classic_packet, next_hop=from_node)
             log.debug(f"{self.own}: send {classic_packet.msg} to {from_node}")
         elif cmd == "next":
-            # finish or request to the next hop
             if self.own == transmit.dst:
                 result_epr = self.memory.read(transmit.first_epr_name)
                 self.memory.read(transmit.second_epr_name)
@@ -271,6 +272,77 @@ class EntanglementDistributionApp(Application):
                     log.debug(
                         f"{self.own}: send {classic_packet} to {from_node}")
                     cchannel.send(classic_packet, next_hop=transmit.src)
+
+    def is_cross_process_swap(self, transmit: Transmit, from_node: QNode) -> bool:
+        """Check whether a swap operation involves nodes in different MPI processes.
+
+        Returns True if either the src or the from_node is owned by a different
+        MPI rank, meaning the local set_epr calls cannot reach them directly.
+        """
+        sim = self._simulator
+        if not hasattr(sim, 'qsm_enabled') or not sim.qsm_enabled:
+            return False
+        if getattr(sim, 'qsm', None) is None:
+            return False
+
+        my_rank = sim.rank
+        src_rank = sim.get_node_rank(transmit.src.name)
+        from_rank = sim.get_node_rank(from_node.name)
+
+        if src_rank is not None and src_rank != my_rank:
+            return True
+        if from_rank is not None and from_rank != my_rank:
+            return True
+        return False
+
+    def qsm_swap(self, transmit: Transmit, from_node: QNode) -> None:
+        """Delegate a cross-process entanglement swap to the Global QSM.
+
+        This worker is a pure "order placer": it reads (consumes) the two
+        input EPRs from its local memory, then hands the operation to the
+        Local QSM without computing it locally and without writing any
+        endpoint.  The Global QSM executes the swap in timestamp order and
+        pushes ``set_epr`` instructions back to every affected rank (including
+        this one); those instructions write the result into each endpoint's
+        memory at the synchronization barrier.
+        """
+        sim = self._simulator
+
+        first_epr = self.memory.read(transmit.first_epr_name)
+        second_epr = self.memory.read(transmit.second_epr_name)
+
+        if first_epr is None or second_epr is None:
+            log.error("QSM swap: EPRs not found in local memory")
+            return
+
+        src_node = transmit.src
+        src_rank = sim.get_node_rank(src_node.name)
+        from_rank = sim.get_node_rank(from_node.name)
+        my_rank = sim.rank
+
+        if src_rank is None:
+            src_rank = my_rank
+        if from_rank is None:
+            from_rank = my_rank
+
+        new_epr_name = f"{my_rank}:{uuid.uuid4().hex}"
+
+        endpoints = [
+            {"rank": src_rank, "node": src_node.name, "role": "second"},
+            {"rank": from_rank, "node": from_node.name, "role": "first"},
+        ]
+
+        log.debug("QSM swap: queueing swap (transmit=%s, src=%s r%d, from=%s r%d, epr=%s)",
+                  transmit.id, src_node.name, src_rank, from_node.name,
+                  from_rank, new_epr_name)
+
+        sim.qsm.run_swap(
+            first=first_epr,
+            second=second_epr,
+            result_name=new_epr_name,
+            transmit_id=transmit.id,
+            endpoints=endpoints,
+        )
 
     def generate_qubit(self, src: QNode, dst: QNode,
                        transmit_id: Optional[str] = None) -> QuantumModel:

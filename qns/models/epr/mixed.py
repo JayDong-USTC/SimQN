@@ -70,13 +70,16 @@ class MixedStateEntanglement(BaseEntanglement, QuantumModel):
         self.c = self.c/total
         self.d = self.d/total
 
-    def swapping(self, epr: "MixedStateEntanglement", name: Optional[str] = None):
+    def swapping(self, epr: "MixedStateEntanglement", name: Optional[str] = None,
+                 prob_sample: Optional[float] = None):
         """
         Use `self` and `epr` to perfrom swapping and distribute a new entanglement
 
         Args:
             epr (MixedEntanglement): another entanglement
             name (str): the name of the new entanglement
+            prob_sample (float): accepted for interface uniformity; the mixed
+                state swap is deterministic so the value is ignored.
         Returns:
             the new distributed entanglement
         """
@@ -94,7 +97,8 @@ class MixedStateEntanglement(BaseEntanglement, QuantumModel):
         ne.normalized()
         return ne
 
-    def distillation(self, epr: "MixedStateEntanglement", name: Optional[str] = None):
+    def distillation(self, epr: "MixedStateEntanglement", name: Optional[str] = None,
+                     prob_sample: Optional[float] = None):
         """
         Use `self` and `epr` to perfrom distillation and distribute a new entanglement.
         Using BBPSSW protocol.
@@ -102,6 +106,10 @@ class MixedStateEntanglement(BaseEntanglement, QuantumModel):
         Args:
             epr (BaseEntanglement): another entanglement
             name (str): the name of the new entanglement
+            prob_sample (float): an explicit random sample in [0, 1).
+                When provided, it replaces the internal random draw so that
+                the same operation yields the same result across serial and
+                parallel simulation (e.g. when the Global QSM executes it).
         Returns:
             the new distributed entanglement
         """
@@ -114,7 +122,8 @@ class MixedStateEntanglement(BaseEntanglement, QuantumModel):
         self.is_decoherenced = True
         p_succ = (self.a+self.d)*(epr.a+epr.d) + (self.b+self.c)*(epr.c + epr.b)
 
-        if get_rand() > p_succ:
+        r = get_rand() if prob_sample is None else prob_sample
+        if r > p_succ:
             ne.is_decoherenced = True
             ne.fidelity = 0
             return

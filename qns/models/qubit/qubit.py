@@ -239,6 +239,15 @@ class Qubit(QuantumModel):
         self.state = QState([self], state=state, rho=rho)
         self.operate_decoherence_rate = operate_decoherence_rate
         self.measure_decoherence_rate = measure_decoherence_rate
+        self.id = None
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state['id'] = self.id
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
 
     def measure(self):
         """
